@@ -73,3 +73,9 @@ The connector stores no key or token. The value is read from the process environ
 - [Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)
 
 This repository is an open-source connector for a hosted service. Its source code does not include the hosted backend.
+
+## Related repositories
+
+- **[invokely-statistics](https://github.com/estevecastells/invokely-statistics)** — Gemini CLI extension for querying official statistics over Invokely hosted MCP
+
+Works with any stdio MCP client including Claude Desktop, Cursor, VS Code, Windsurf and Codex.
