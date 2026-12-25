@@ -1,5 +1,5 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js';
 
@@ -42,11 +42,16 @@ function getApiKey(value) {
   return normalized || undefined;
 }
 
+function isExpiredSessionError(error, hadSession) {
+  return hadSession && error instanceof StreamableHTTPError && error.code === 404;
+}
+
 export function createConnector({ apiKey: apiKeyValue = process.env.INVOKELY_API_KEY, fetchImpl = fetch } = {}) {
   const apiKey = getApiKey(apiKeyValue);
   const endpoint = endpointFor(apiKey);
   const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
   const upstreamFetch = safeFetch(fetchImpl, endpoint);
+  const expiredClients = new WeakSet();
 
   let upstreamClient;
   let connectionPromise;
@@ -58,6 +63,11 @@ export function createConnector({ apiKey: apiKeyValue = process.env.INVOKELY_API
     { name: 'invokely-mcp-connector', version: '0.1.0' },
     { capabilities: { tools: { listChanged: false } } },
   );
+
+  async function resetUpstreamClient(client) {
+    if (upstreamClient === client) upstreamClient = undefined;
+    await client.close().catch(() => {});
+  }
 
   async function closeUpstream() {
     if (closingPromise) return closingPromise;
@@ -91,6 +101,9 @@ export function createConnector({ apiKey: apiKeyValue = process.env.INVOKELY_API
 
     const client = new Client({ name: 'invokely-mcp-connector', version: '0.1.0' });
     client.onerror = () => {};
+    client.onclose = () => {
+      if (upstreamClient === client) upstreamClient = undefined;
+    };
     const transport = new StreamableHTTPClientTransport(endpoint, {
       fetch: upstreamFetch,
       requestInit: { headers },
@@ -119,8 +132,21 @@ export function createConnector({ apiKey: apiKeyValue = process.env.INVOKELY_API
 
   async function forward(operation) {
     try {
-      const client = await getUpstreamClient();
-      return await operation(client);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const client = await getUpstreamClient();
+        const hadSession = Boolean(client.transport?.sessionId);
+        try {
+          return await operation(client);
+        } catch (error) {
+          const expired = isExpiredSessionError(error, hadSession);
+          if (expired) expiredClients.add(client);
+          if (isClosed || (!expired && !expiredClients.has(client))) {
+            throw error;
+          }
+          await resetUpstreamClient(client);
+          if (attempt === 1) throw error;
+        }
+      }
     } catch {
       throw new McpError(ErrorCode.InternalError, SAFE_ERROR);
     }

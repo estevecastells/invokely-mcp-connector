@@ -195,6 +195,211 @@ test('uses only fixed Invokely hosts and aborts the upstream connection on shutd
   }
 });
 
+test('re-initializes and recovers when an upstream MCP session expires with HTTP 404', async () => {
+  const expectedResult = { content: [{ type: 'text', text: '42' }] };
+  const requests = [];
+  let activeSession;
+  let sessionCounter = 0;
+
+  const fetchImpl = async (input, init = {}) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const headers = new Headers(init.headers);
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ url, method: init.method, headers, body, signal: init.signal });
+
+    if (init.method === 'GET') return new Response(null, { status: 405 });
+    if (body?.method === 'initialize') {
+      sessionCounter += 1;
+      activeSession = `session-${sessionCounter}`;
+      return Response.json(
+        {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            protocolVersion: '2025-11-25',
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: 'invokely', version: '1.0.0' },
+          },
+        },
+        { headers: { 'mcp-session-id': activeSession } },
+      );
+    }
+    if (headers.get('mcp-session-id') !== activeSession) {
+      return new Response('Session expired', { status: 404 });
+    }
+    if (body?.method === 'notifications/initialized') return new Response(null, { status: 202 });
+    if (body?.method === 'tools/list') {
+      return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools: [tool] } });
+    }
+    if (body?.method === 'tools/call') {
+      return Response.json({ jsonrpc: '2.0', id: body.id, result: expectedResult });
+    }
+    return new Response(JSON.stringify({ error: 'unexpected request' }), { status: 500 });
+  };
+
+  const connector = createConnector({ apiKey: 'ivk_test_secret', fetchImpl });
+  const client = await connectedLocalClient(connector);
+
+  const firstList = await client.listTools();
+  assert.deepEqual(firstList.tools, [tool]);
+
+  // Simulate hosted backend restart / session expiration
+  activeSession = 'expired';
+
+  const result = await client.callTool({ name: 'get_value', arguments: { indicator: 'population' } });
+  assert.deepEqual(result, expectedResult);
+
+  // Subsequent request should reuse session-2 without re-initializing
+  const secondList = await client.listTools();
+  assert.deepEqual(secondList.tools, [tool]);
+
+  const initRequests = requests.filter(request => request.body?.method === 'initialize');
+  assert.equal(initRequests.length, 2);
+  assert.equal(initRequests[1].headers.get('mcp-session-id'), null);
+  assert.equal(initRequests[0].signal.aborted, true);
+
+  const toolCalls = requests.filter(request => request.body?.method === 'tools/call');
+  assert.deepEqual(toolCalls.map(request => request.headers.get('mcp-session-id')), ['session-1', 'session-2']);
+
+  await client.close();
+  await connector.close();
+});
+
+test('concurrent requests share one re-initialization when the upstream session expires', async () => {
+  const expectedResult = { content: [{ type: 'text', text: '99' }] };
+  const requests = [];
+  let activeSession;
+  let sessionCounter = 0;
+  let markFirst404;
+  let releaseSecond404;
+  const first404Seen = new Promise(resolve => { markFirst404 = resolve; });
+  const second404Gate = new Promise(resolve => { releaseSecond404 = resolve; });
+  let expiredHits = 0;
+
+  const fetchImpl = async (input, init = {}) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const headers = new Headers(init.headers);
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    requests.push({ url, method: init.method, headers, body, signal: init.signal });
+
+    if (init.method === 'GET') return new Response(null, { status: 405 });
+    if (body?.method === 'initialize') {
+      sessionCounter += 1;
+      activeSession = `session-${sessionCounter}`;
+      return Response.json(
+        {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            protocolVersion: '2025-11-25',
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: 'invokely', version: '1.0.0' },
+          },
+        },
+        { headers: { 'mcp-session-id': activeSession } },
+      );
+    }
+    if (headers.get('mcp-session-id') !== activeSession) {
+      expiredHits += 1;
+      if (expiredHits === 1) {
+        markFirst404();
+        return new Response('Session expired', { status: 404 });
+      }
+      // Hold the second expired request until the first has triggered recovery (which may abort it)
+      await Promise.race([
+        second404Gate,
+        new Promise((_, reject) => {
+          if (init.signal?.aborted) reject(init.signal.reason ?? new Error('aborted'));
+          else init.signal?.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')), { once: true });
+        }),
+      ]);
+      return new Response('Session expired', { status: 404 });
+    }
+    if (body?.method === 'notifications/initialized') return new Response(null, { status: 202 });
+    if (body?.method === 'tools/list') {
+      return Response.json({ jsonrpc: '2.0', id: body.id, result: { tools: [tool] } });
+    }
+    if (body?.method === 'tools/call') {
+      return Response.json({ jsonrpc: '2.0', id: body.id, result: expectedResult });
+    }
+    return new Response(JSON.stringify({ error: 'unexpected request' }), { status: 500 });
+  };
+
+  const connector = createConnector({ apiKey: 'ivk_test_secret', fetchImpl });
+  const client = await connectedLocalClient(connector);
+
+  await client.listTools();
+  activeSession = 'expired';
+
+  const listPromise = client.listTools();
+  const callPromise = client.callTool({ name: 'get_value', arguments: { indicator: 'gdp' } });
+  await first404Seen;
+  releaseSecond404();
+
+  const [listed, called] = await Promise.all([listPromise, callPromise]);
+  assert.deepEqual(listed.tools, [tool]);
+  assert.deepEqual(called, expectedResult);
+  assert.equal(requests.filter(request => request.body?.method === 'initialize').length, 2);
+
+  await client.close();
+  await connector.close();
+});
+
+test('does not retry stateless HTTP 404 or loop when HTTP 404 persists across sessions', async () => {
+  const statelessMock = upstreamFetch({ failureStatus: 404, failureText: 'Not found secret_detail' });
+  const statelessConnector = createConnector({ fetchImpl: statelessMock.fetchImpl });
+  const statelessClient = await connectedLocalClient(statelessConnector);
+
+  await assert.rejects(statelessClient.listTools(), error => {
+    assert.match(error.message, /could not complete the request/i);
+    assert.doesNotMatch(error.message, /secret_detail/);
+    return true;
+  });
+  assert.equal(statelessMock.requests.filter(request => request.body?.method === 'initialize').length, 1);
+  assert.equal(statelessMock.requests.filter(request => request.body?.method === 'tools/list').length, 1);
+  await statelessClient.close();
+  await statelessConnector.close();
+
+  const statefulRequests = [];
+  let sessionCounter = 0;
+  const persistent404Fetch = async (input, init = {}) => {
+    const body = init.body ? JSON.parse(String(init.body)) : undefined;
+    statefulRequests.push({ method: init.method, body });
+    if (init.method === 'GET') return new Response(null, { status: 405 });
+    if (body?.method === 'initialize') {
+      sessionCounter += 1;
+      return Response.json(
+        {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            protocolVersion: '2025-11-25',
+            capabilities: { tools: { listChanged: false } },
+            serverInfo: { name: 'invokely', version: '1.0.0' },
+          },
+        },
+        { headers: { 'mcp-session-id': `session-${sessionCounter}` } },
+      );
+    }
+    if (body?.method === 'notifications/initialized') return new Response(null, { status: 202 });
+    return new Response('Missing session ivk_secret_must_not_leak', { status: 404 });
+  };
+
+  const statefulConnector = createConnector({ apiKey: 'ivk_secret_must_not_leak', fetchImpl: persistent404Fetch });
+  const statefulClient = await connectedLocalClient(statefulConnector);
+
+  await assert.rejects(statefulClient.listTools(), error => {
+    assert.match(error.message, /could not complete the request/i);
+    assert.doesNotMatch(error.message, /ivk_secret_must_not_leak|Missing session/);
+    return true;
+  });
+  assert.equal(statefulRequests.filter(request => request.body?.method === 'initialize').length, 2);
+  assert.equal(statefulRequests.filter(request => request.body?.method === 'tools/list').length, 2);
+
+  await statefulClient.close();
+  await statefulConnector.close();
+});
+
 test('SIGTERM closes local MCP and aborts a hung upstream initialization without stdout output', async () => {
   let resolveStarted;
   let upstreamSignal;
